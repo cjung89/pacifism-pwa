@@ -511,9 +511,11 @@
         <h1 class="title" style="font-size: clamp(28px, 6vw, 40px);">HOLD</h1>
         <p class="subtitle">Take a breath. The swarm is waiting.</p>
         <button id="resume-btn" class="cta">Resume</button>
-        <div style="margin-top: 10px;">
+        <div style="margin-top: 10px; display: flex; justify-content: center; gap: 8px; flex-wrap: wrap;">
           <button id="restart-pause-btn" class="chip-btn" style="padding: 9px 18px;">Restart Run</button>
+          <button id="update-btn" class="chip-btn" style="padding: 9px 16px;" title="Clear cache and reload latest version">Update / Reload</button>
         </div>
+        <div id="version-tag" style="margin-top: 14px; font-size: 11px; letter-spacing: 0.14em; color: rgba(126, 163, 189, 0.72); text-transform: uppercase;">v1.3</div>
       </div>
     </div>
 
@@ -1372,6 +1374,7 @@
       const playBtn = document.getElementById("play-btn");
       const resumeBtn = document.getElementById("resume-btn");
       const restartPauseBtn = document.getElementById("restart-pause-btn");
+      const updateBtn = document.getElementById("update-btn");
       const retryBtn = document.getElementById("retry-btn");
       const newBestBadge = document.getElementById("new-best-badge");
 
@@ -2119,6 +2122,25 @@
       retryBtn.addEventListener("click", startGame);
       resumeBtn.addEventListener("click", togglePause);
       restartPauseBtn.addEventListener("click", startGame);
+      updateBtn.addEventListener("click", async () => {
+        updateBtn.disabled = true;
+        updateBtn.textContent = "Updating…";
+        try {
+          if ("serviceWorker" in navigator) {
+            const regs = await navigator.serviceWorker.getRegistrations();
+            await Promise.all(regs.map((r) => r.unregister()));
+          }
+          if ("caches" in window) {
+            const keys = await caches.keys();
+            await Promise.all(keys.map((k) => caches.delete(k)));
+          }
+        } catch {
+          // Proceed with hard reload even if storage clearing is restricted
+        }
+        const url = new URL(window.location.href);
+        url.searchParams.set("v", String(Date.now()));
+        window.location.replace(url.toString());
+      });
       pauseBtn.addEventListener("click", () => {
         sound.unlock();
         if (mode === "playing" || mode === "paused") togglePause();
