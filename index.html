@@ -562,19 +562,64 @@
         constructor() {
           this.ctx = null;
           this.muted = false;
+          this.musicMuted = false;
           this.noiseBuffer = null;
+
+          // Music bus & look-ahead sequencer state
+          this.musicGain = null;
+          this.musicFilter = null;
+          this.bpm = 136;
+          this.nextStepTime = 0;
+          this.step = 0;
+          this.musicStarted = false;
+          this.musicProg = [
+            // A minor -> F major -> C major -> G major (MIDI roots + arp chords)
+            { bass: 45, chord: [57, 60, 64, 69, 72] },
+            { bass: 41, chord: [53, 57, 60, 65, 69] },
+            { bass: 48, chord: [60, 64, 67, 72, 76] },
+            { bass: 43, chord: [55, 59, 62, 67, 71] }
+          ];
+          this.leadMelody = [
+            // 32-step (2-bar) soaring synth hook, null = rest
+            76, null, null, 72, null, 74, null, 76,
+            null, null, 79, null, 76, null, 72, null,
+            72, null, null, 69, null, 72, null, 74,
+            null, null, 76, null, 74, null, 71, null
+          ];
         }
 
         unlock() {
-          if (!this.ctx) {
-            const AudioCtx = window.AudioContext || window.webkitAudioContext;
-            if (!AudioCtx) return;
-            this.ctx = new AudioCtx();
-            this._buildNoise();
+          try {
+            if (!this.ctx) {
+              const AudioCtx = window.AudioContext || window.webkitAudioContext;
+              if (!AudioCtx) return;
+              this.ctx = new AudioCtx();
+              this._buildNoise();
+              this._buildMusicBus();
+            }
+            if (this.ctx && this.ctx.state === "suspended") {
+              this.ctx.resume().catch(() => {});
+            }
+            if (this.ctx && !this.musicStarted) {
+              this.nextStepTime = this.ctx.currentTime + 0.08;
+              this.musicStarted = true;
+            }
+          } catch {
+            // Safe fallback on restricted audio contexts
           }
-          if (this.ctx && this.ctx.state === "suspended") {
-            this.ctx.resume().catch(() => {});
-          }
+        }
+
+        _buildMusicBus() {
+          this.musicFilter = this.ctx.createBiquadFilter();
+          this.musicFilter.type = "lowpass";
+          this.musicFilter.frequency.value = 3400;
+          this.musicFilter.Q.value = 1.4;
+
+          this.musicGain = this.ctx.createGain();
+          this.musicGain.gain.value = (this.muted || this.musicMuted) ? 0 : 0.34;
+
+          this.musicFilter.connect(this.musicGain);
+          this.musicGain.connect(this.ctx.destination);
         }
 
         _buildNoise() {
@@ -588,13 +633,183 @@
           this.noiseBuffer = buffer;
         }
 
+        _midiToFreq(m) {
+          return 440 * Math.pow(2, (m - 69) / 12);
+        }
+
         toggleMute() {
           this.muted = !this.muted;
+          if (this.musicGain && this.ctx) {
+            const target = (this.muted || this.musicMuted) ? 0 : 0.34;
+            this.musicGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.04);
+          }
           return this.muted;
+        }
+
+        toggleMusic() {
+          this.musicMuted = !this.musicMuted;
+          if (this.musicGain && this.ctx) {
+            const target = (this.muted || this.musicMuted) ? 0 : 0.34;
+            this.musicGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.04);
+          }
+          return this.musicMuted;
         }
 
         _ready() {
           return !this.muted && this.ctx && this.ctx.state === "running";
+        }
+
+        tickMusic(gameMode, wave, mult) {
+          if (!this.ctx || this.ctx.state !== "running" || !this.musicGain) return;
+          const now = this.ctx.currentTime;
+
+          // Smoothly duck filter on pause/title/gameover and open up during high intensity
+          const targetCutoff = gameMode === "paused" ? 420
+            : gameMode === "gameover" ? 560
+            : gameMode === "title" ? 1350
+            : Math.min(7200, 2900 + wave * 360 + Math.min(mult, 40) * 55);
+          const targetVol = (this.muted || this.musicMuted) ? 0
+            : gameMode === "title" ? 0.16
+            : gameMode === "paused" ? 0.18
+            : gameMode === "gameover" ? 0.15
+            : 0.34;
+
+          this.musicFilter.frequency.setTargetAtTime(targetCutoff, now, 0.14);
+          this.musicGain.gain.setTargetAtTime(targetVol, now, 0.08);
+
+          if (!this.musicStarted) {
+            this.nextStepTime = now + 0.06;
+            this.musicStarted = true;
+          }
+
+          // Guard against tab backgrounding causing huge catch-up bursts
+          if (this.nextStepTime < now - 0.25) {
+            this.nextStepTime = now + 0.05;
+          }
+
+          const stepDur = 60 / this.bpm / 4; // 16th note duration
+          const scheduleAhead = 0.14;
+          const intensity = gameMode !== "playing" ? 0
+            : (wave >= 4 || mult >= 16) ? 3
+            : (wave >= 2 || mult >= 6) ? 2
+            : 1;
+
+          while (this.nextStepTime < now + scheduleAhead) {
+            if (!this.muted && !this.musicMuted) {
+              this._scheduleStep(this.step, this.nextStepTime, stepDur, intensity);
+            }
+            this.nextStepTime += stepDur;
+            this.step = (this.step + 1) % 64;
+          }
+        }
+
+        _scheduleStep(step, t, dur, intensity) {
+          const bar = Math.floor(step / 16) % 4;
+          const s = step % 16;
+          const chordInfo = this.musicProg[bar];
+
+          // 1. Punchy 4-on-the-floor kick (beats 0, 4, 8, 12)
+          if (intensity >= 1 && s % 4 === 0) {
+            const osc = this.ctx.createOscillator();
+            const g = this.ctx.createGain();
+            osc.type = "sine";
+            osc.frequency.setValueAtTime(145, t);
+            osc.frequency.exponentialRampToValueAtTime(38, t + 0.11);
+            g.gain.setValueAtTime(0.55, t);
+            g.gain.exponentialRampToValueAtTime(0.001, t + 0.19);
+            osc.connect(g);
+            g.connect(this.musicGain);
+            osc.start(t);
+            osc.stop(t + 0.2);
+          }
+
+          // 2. Driving octave synth bass (8th notes with sidechain dip on kick)
+          if (s % 2 === 0) {
+            const octave = (s % 4 === 2 && intensity >= 1) ? 12 : 0;
+            const osc = this.ctx.createOscillator();
+            const g = this.ctx.createGain();
+            osc.type = intensity >= 1 ? "sawtooth" : "triangle";
+            osc.frequency.setValueAtTime(this._midiToFreq(chordInfo.bass + octave - 12), t);
+            const peak = (s % 4 === 0 && intensity >= 1) ? 0.12 : 0.22;
+            g.gain.setValueAtTime(0.001, t);
+            g.gain.linearRampToValueAtTime(peak, t + 0.015);
+            g.gain.exponentialRampToValueAtTime(0.001, t + dur * 1.85);
+            osc.connect(g);
+            g.connect(this.musicFilter);
+            osc.start(t);
+            osc.stop(t + dur * 1.9);
+          }
+
+          // 3. Shimmering 16th-note neon arpeggiator
+          if (intensity >= 1 || s % 2 === 0) {
+            const arpIdx = (s * 3 + bar) % chordInfo.chord.length;
+            const midi = chordInfo.chord[arpIdx] + (s >= 8 && intensity >= 2 ? 12 : 0);
+            const osc = this.ctx.createOscillator();
+            const g = this.ctx.createGain();
+            osc.type = intensity >= 2 ? "triangle" : "sine";
+            osc.frequency.setValueAtTime(this._midiToFreq(midi), t);
+            g.gain.setValueAtTime(0.001, t);
+            g.gain.linearRampToValueAtTime(intensity >= 1 ? 0.11 : 0.075, t + 0.008);
+            g.gain.exponentialRampToValueAtTime(0.001, t + dur * 0.92);
+            osc.connect(g);
+            g.connect(this.musicFilter);
+            osc.start(t);
+            osc.stop(t + dur);
+          }
+
+          // 4. Crisp hi-hat (offbeat & 16th shimmer on higher intensity)
+          if (this.noiseBuffer && intensity >= 1 && (s % 2 === 1 || intensity >= 2)) {
+            const n = this.ctx.createBufferSource();
+            n.buffer = this.noiseBuffer;
+            const hp = this.ctx.createBiquadFilter();
+            hp.type = "highpass";
+            hp.frequency.value = s % 4 === 2 ? 6800 : 8800;
+            const g = this.ctx.createGain();
+            const amp = s % 4 === 2 ? 0.11 : 0.05;
+            g.gain.setValueAtTime(amp, t);
+            g.gain.exponentialRampToValueAtTime(0.001, t + (s % 4 === 2 ? 0.075 : 0.032));
+            n.connect(hp);
+            hp.connect(g);
+            g.connect(this.musicGain);
+            n.start(t);
+            n.stop(t + 0.085);
+          }
+
+          // 5. Punchy clap/snare on beats 2 & 4 (wave 2+)
+          if (this.noiseBuffer && intensity >= 2 && (s === 4 || s === 12)) {
+            const n = this.ctx.createBufferSource();
+            n.buffer = this.noiseBuffer;
+            const bp = this.ctx.createBiquadFilter();
+            bp.type = "bandpass";
+            bp.frequency.value = 1850;
+            bp.Q.value = 0.9;
+            const g = this.ctx.createGain();
+            g.gain.setValueAtTime(0.16, t);
+            g.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
+            n.connect(bp);
+            bp.connect(g);
+            g.connect(this.musicGain);
+            n.start(t);
+            n.stop(t + 0.12);
+          }
+
+          // 6. Soaring lead synth counter-melody (wave 4+ / high multiplier)
+          if (intensity >= 3) {
+            const leadNote = this.leadMelody[step % this.leadMelody.length];
+            if (leadNote !== null) {
+              const osc = this.ctx.createOscillator();
+              const g = this.ctx.createGain();
+              osc.type = "square";
+              osc.frequency.setValueAtTime(this._midiToFreq(leadNote), t);
+              g.gain.setValueAtTime(0.001, t);
+              g.gain.linearRampToValueAtTime(0.065, t + 0.014);
+              g.gain.exponentialRampToValueAtTime(0.001, t + dur * 2.2);
+              osc.connect(g);
+              g.connect(this.musicFilter);
+              osc.start(t);
+              osc.stop(t + dur * 2.3);
+            }
+          }
         }
 
         playGateBurst(kills = 0) {
@@ -843,8 +1058,8 @@
           this.bindGroup = null;
           this.lineVB = null;
           this.quadVB = null;
-          this.maxLineFloats = 340000; // dense colored grid + stretched spark streaks + shards
-          this.maxQuadFloats = 260000; // soft neon bloom halos & spark cores
+          this.maxLineFloats = 520000; // dense colored grid + thousands of needle sparks & wisps
+          this.maxQuadFloats = 380000; // soft neon bloom halos, flares & spark cores
           this.lineData = new Float32Array(this.maxLineFloats);
           this.quadData = new Float32Array(this.maxQuadFloats);
           this.lineFloatCount = 0;
@@ -1227,6 +1442,8 @@
       let enemies = [];
       let geoms = [];
       let shockwaves = [];
+      let flares = [];
+      let subBursts = [];
       let particles = [];
       let popups = [];
       let stars = [];
@@ -1329,19 +1546,32 @@
         popups.push({ x, y, vy: -38, text, color, life: 0.9, maxLife: 0.9, scale });
       }
 
-      const MAX_PARTICLES = 1800;
+      const MAX_PARTICLES = 3000;
 
       function pushParticle(p) {
         if (particles.length >= MAX_PARTICLES) particles.shift();
         particles.push(p);
       }
 
-      function burstParticles(x, y, count, colorRGB, speedLo, speedHi, sizeLo = 1.6, sizeHi = 3.8, lifeLo = 0.28, lifeHi = 0.85, kind = "streak") {
+      function addFlare(x, y, radius, colorRGB, life = 0.28, spikes = 4) {
+        flares.push({
+          x, y, radius,
+          r: colorRGB[0], g: colorRGB[1], b: colorRGB[2],
+          life, maxLife: life,
+          rot: rand(0, Math.PI * 0.5),
+          spikes
+        });
+      }
+
+      function scheduleSubBurst(delay, x, y, colorRGB, count = 42, speedHi = 360) {
+        subBursts.push({ delay, x, y, colorRGB, count, speedHi });
+      }
+
+      function burstParticles(x, y, count, colorRGB, speedLo, speedHi, sizeLo = 1.6, sizeHi = 3.8, lifeLo = 0.3, lifeHi = 0.95, kind = "streak", coolRGB = null) {
         for (let i = 0; i < count; i++) {
           const ang = Math.random() * Math.PI * 2;
           const spd = rand(speedLo, speedHi);
           const life = rand(lifeLo, lifeHi);
-          // Slight color variance for rich arcade fireworks
           const jitter = rand(-0.08, 0.12);
           pushParticle({
             kind,
@@ -1351,35 +1581,67 @@
             r: clamp(colorRGB[0] + jitter, 0, 1),
             g: clamp(colorRGB[1] + jitter * 0.7, 0, 1),
             b: clamp(colorRGB[2] + jitter, 0, 1),
+            cr: coolRGB ? coolRGB[0] : clamp(colorRGB[0] * 0.85, 0, 1),
+            cg: coolRGB ? coolRGB[1] : clamp(colorRGB[1] * 0.55, 0, 1),
+            cb: coolRGB ? coolRGB[2] : clamp(colorRGB[2] * 0.95, 0, 1),
             size: rand(sizeLo, sizeHi),
             life, maxLife: life,
-            drag: kind === "ember" ? rand(0.95, 0.985) : rand(0.925, 0.968),
+            drag: kind === "ember" ? rand(0.955, 0.986) : rand(0.935, 0.974),
             rot: Math.random() * Math.PI * 2,
             rotSpd: rand(-11, 11),
-            stretch: rand(0.028, 0.055),
-            bounce: true
+            curl: 0,
+            stretch: kind === "streak" ? rand(0.042, 0.078) : 0.03,
+            bounce: kind !== "ember",
+            bouncedOnce: false
           });
         }
       }
 
-      function burstShards(x, y, count, colorRGB, speedLo = 100, speedHi = 340, sizeLo = 5, sizeHi = 10) {
+      function burstWisps(x, y, count, colorRGB, coolRGB, speedLo = 140, speedHi = 380) {
+        for (let i = 0; i < count; i++) {
+          const ang = (i / count) * Math.PI * 2 + rand(-0.2, 0.2);
+          const spd = rand(speedLo, speedHi);
+          const life = rand(0.55, 1.15);
+          pushParticle({
+            kind: "wisp",
+            x, y,
+            vx: Math.cos(ang) * spd,
+            vy: Math.sin(ang) * spd,
+            r: colorRGB[0], g: colorRGB[1], b: colorRGB[2],
+            cr: coolRGB[0], cg: coolRGB[1], cb: coolRGB[2],
+            size: rand(2.2, 3.6),
+            life, maxLife: life,
+            drag: rand(0.955, 0.978),
+            rot: 0, rotSpd: 0,
+            curl: (Math.random() < 0.5 ? 1 : -1) * rand(1.9, 3.8),
+            stretch: 0.065,
+            bounce: true,
+            bouncedOnce: false
+          });
+        }
+      }
+
+      function burstShards(x, y, count, colorRGB, speedLo = 110, speedHi = 380, sizeLo = 5, sizeHi = 11) {
         for (let i = 0; i < count; i++) {
           const ang = (i / count) * Math.PI * 2 + rand(-0.3, 0.3);
           const spd = rand(speedLo, speedHi);
-          const life = rand(0.45, 0.95);
+          const life = rand(0.5, 1.1);
           pushParticle({
             kind: "shard",
             x, y,
             vx: Math.cos(ang) * spd,
             vy: Math.sin(ang) * spd,
             r: colorRGB[0], g: colorRGB[1], b: colorRGB[2],
+            cr: colorRGB[0], cg: colorRGB[1], cb: colorRGB[2],
             size: rand(sizeLo, sizeHi),
             life, maxLife: life,
-            drag: rand(0.94, 0.97),
+            drag: rand(0.945, 0.974),
             rot: Math.random() * Math.PI * 2,
-            rotSpd: rand(-14, 14),
+            rotSpd: rand(-16, 16),
+            curl: 0,
             stretch: 0,
-            bounce: true
+            bounce: true,
+            bouncedOnce: false
           });
         }
       }
@@ -1511,8 +1773,8 @@
           radius: 10,
           maxRadius: blastRadius,
           speed: blastRadius * 3.15,
-          life: 0.52,
-          maxLife: 0.52,
+          life: 0.56,
+          maxLife: 0.56,
           color: [1.0, 0.72, 0.22]
         });
         shockwaves.push({
@@ -1520,18 +1782,34 @@
           y: gate.y,
           radius: 4,
           maxRadius: blastRadius * 0.72,
-          speed: blastRadius * 2.5,
-          life: 0.36,
-          maxLife: 0.36,
-          color: [1.0, 0.95, 0.75]
+          speed: blastRadius * 2.55,
+          life: 0.38,
+          maxLife: 0.38,
+          color: [1.0, 0.96, 0.78]
         });
 
-        // Colored grid ripple + massive Geometry Wars fireworks!
-        grid.applyForce(gate.x, gate.y, blastRadius * 1.25, 28, [1.0, 0.68, 0.16], 0.95);
-        burstParticles(gate.x, gate.y, 92, [1.0, 0.74, 0.22], 120, 560, 1.8, 4.2, 0.35, 0.95, "streak");
-        burstParticles(gate.x, gate.y, 44, [1.0, 0.34, 0.42], 80, 380, 2.0, 3.8, 0.3, 0.78, "streak");
-        burstParticles(gate.x, gate.y, 26, [1.0, 0.94, 0.7], 40, 220, 1.4, 2.8, 0.55, 1.25, "ember");
-        burstShards(gate.x, gate.y, 12, [1.0, 0.72, 0.25], 110, 360, 6, 11);
+        // Supernova 4-point star flare
+        addFlare(gate.x, gate.y, blastRadius * 0.78, [1.0, 0.88, 0.45], 0.36, 4);
+        addFlare(gate.x, gate.y, blastRadius * 0.42, [1.0, 0.98, 0.9], 0.24, 6);
+
+        // Colored grid ripple + massive layered Geometry Wars fireworks!
+        grid.applyForce(gate.x, gate.y, blastRadius * 1.32, 32, [1.0, 0.68, 0.16], 1.0);
+        burstParticles(gate.x, gate.y, 145, [1.0, 0.82, 0.32], 140, 680, 1.8, 4.2, 0.38, 1.08, "streak", [1.0, 0.28, 0.18]);
+        burstParticles(gate.x, gate.y, 75, [1.0, 0.42, 0.48], 90, 480, 2.0, 3.8, 0.32, 0.88, "streak", [0.85, 0.15, 0.65]);
+        burstWisps(gate.x, gate.y, 16, [1.0, 0.9, 0.48], [1.0, 0.35, 0.2], 150, 390);
+        burstParticles(gate.x, gate.y, 44, [1.0, 0.95, 0.72], 40, 280, 1.4, 3.0, 0.65, 1.45, "ember", [1.0, 0.55, 0.18]);
+        burstShards(gate.x, gate.y, 18, [1.0, 0.76, 0.26], 120, 410, 6, 12);
+
+        // Delayed rolling secondary firework sub-bursts around the blast ring!
+        const numSubs = 4;
+        for (let s = 0; s < numSubs; s++) {
+          const ang = (s / numSubs) * Math.PI * 2 + rand(-0.35, 0.35);
+          const dist = blastRadius * rand(0.32, 0.52);
+          const sx = clamp(gate.x + Math.cos(ang) * dist, arena.x + 24, arena.x + arena.w - 24);
+          const sy = clamp(gate.y + Math.sin(ang) * dist, arena.y + 24, arena.y + arena.h - 24);
+          const col = s % 2 === 0 ? [1.0, 0.74, 0.22] : [1.0, 0.46, 0.36];
+          scheduleSubBurst(0.08 + s * 0.055, sx, sy, col, 38, 340);
+        }
 
         // Kill enemies inside initial blast immediately + mark for ring sweep
         let kills = 0;
@@ -1545,6 +1823,11 @@
           }
         }
 
+        // Big combo celebration flare
+        if (kills >= 6) {
+          addFlare(gate.x, gate.y, blastRadius * 0.95, [0.35, 0.95, 1.0], 0.42, 8);
+        }
+
         const gateBonus = 250 * mult + kills * 50 * mult;
         score += gateBonus;
 
@@ -1555,9 +1838,9 @@
         }
 
         hitStop = Math.min(0.042, 0.018 + kills * 0.002);
-        shakeMag = Math.min(20, 8 + kills * 0.7);
-        arenaPulse = Math.min(1, arenaPulse + 0.65 + kills * 0.04);
-        screenFlash = { r: 1.0, g: 0.76, b: 0.3, a: Math.min(0.24, 0.09 + kills * 0.012) };
+        shakeMag = Math.min(22, 8.5 + kills * 0.75);
+        arenaPulse = Math.min(1, arenaPulse + 0.7 + kills * 0.04);
+        screenFlash = { r: 1.0, g: 0.78, b: 0.32, a: Math.min(0.28, 0.1 + kills * 0.014) };
         sound.playGateBurst(kills);
         syncHUD();
       }
@@ -1567,14 +1850,19 @@
         const pts = e.type === "weaver" ? 150 : e.type === "swarmer" ? 100 : 75;
         score += pts * mult;
 
-        const c = e.type === "weaver" ? [0.96, 0.3, 1.0]
-          : e.type === "swarmer" ? [0.18, 0.94, 1.0]
-          : [0.32, 0.62, 1.0];
+        const c = e.type === "weaver" ? [0.98, 0.32, 1.0]
+          : e.type === "swarmer" ? [0.18, 0.96, 1.0]
+          : [0.34, 0.66, 1.0];
+        const cool = e.type === "weaver" ? [0.45, 0.12, 1.0]
+          : e.type === "swarmer" ? [0.12, 0.38, 1.0]
+          : [0.16, 0.25, 0.95];
 
-        grid.applyForce(e.x, e.y, 68, 7.5, c, 0.42);
-        burstParticles(e.x, e.y, 26, c, 90, 340, 1.4, 3.2, 0.28, 0.72, "streak");
-        burstParticles(e.x, e.y, 6, [1.0, 1.0, 1.0], 60, 210, 1.2, 2.2, 0.22, 0.48, "ember");
-        burstShards(e.x, e.y, 4, c, 70, 210, 4, 8);
+        grid.applyForce(e.x, e.y, 76, 8.5, c, 0.48);
+        addFlare(e.x, e.y, 38, c, 0.16, 4);
+        burstParticles(e.x, e.y, 40, c, 100, 420, 1.4, 3.2, 0.3, 0.78, "streak", cool);
+        burstWisps(e.x, e.y, 3, c, cool, 90, 240);
+        burstParticles(e.x, e.y, 8, [1.0, 1.0, 1.0], 60, 220, 1.2, 2.4, 0.25, 0.55, "ember", c);
+        burstShards(e.x, e.y, 5, c, 80, 250, 4, 8.5);
 
         // Drop emerald Geom
         const geomCount = e.type === "weaver" ? 2 : 1;
@@ -1602,36 +1890,44 @@
         mode = "gameover";
         deathGuardUntil = performance.now() + 420;
 
-        grid.applyForce(player.x, player.y, 380, 42, [1.0, 0.25, 0.38], 1.0);
-        burstParticles(player.x, player.y, 150, [0.32, 0.94, 1.0], 110, 620, 1.8, 4.6, 0.45, 1.3, "streak");
-        burstParticles(player.x, player.y, 90, [1.0, 0.32, 0.44], 80, 460, 1.6, 4.0, 0.42, 1.1, "streak");
-        burstParticles(player.x, player.y, 40, [1.0, 0.95, 0.98], 40, 280, 1.5, 3.0, 0.6, 1.4, "ember");
-        burstShards(player.x, player.y, 18, [0.45, 0.95, 1.0], 120, 420, 6, 12);
+        grid.applyForce(player.x, player.y, 420, 48, [1.0, 0.25, 0.38], 1.0);
+        addFlare(player.x, player.y, 260, [1.0, 0.45, 0.55], 0.48, 8);
+        addFlare(player.x, player.y, 160, [0.45, 0.95, 1.0], 0.34, 4);
+        burstParticles(player.x, player.y, 220, [0.32, 0.96, 1.0], 120, 720, 1.8, 4.6, 0.48, 1.4, "streak", [0.18, 0.36, 1.0]);
+        burstParticles(player.x, player.y, 140, [1.0, 0.34, 0.46], 90, 560, 1.6, 4.2, 0.44, 1.25, "streak", [0.95, 0.12, 0.65]);
+        burstWisps(player.x, player.y, 24, [0.45, 0.98, 1.0], [1.0, 0.25, 0.42], 140, 460);
+        burstParticles(player.x, player.y, 60, [1.0, 0.95, 0.98], 40, 320, 1.5, 3.2, 0.65, 1.6, "ember", [1.0, 0.45, 0.55]);
+        burstShards(player.x, player.y, 24, [0.45, 0.95, 1.0], 130, 480, 6, 13);
+
+        for (let s = 0; s < 5; s++) {
+          const ang = (s / 5) * Math.PI * 2;
+          scheduleSubBurst(0.09 + s * 0.06, player.x + Math.cos(ang) * 70, player.y + Math.sin(ang) * 70, [1.0, 0.36, 0.48], 46, 420);
+        }
 
         shockwaves.push({
           x: player.x,
           y: player.y,
           radius: 8,
-          maxRadius: 380,
-          speed: 560,
-          life: 0.72,
-          maxLife: 0.72,
+          maxRadius: 420,
+          speed: 580,
+          life: 0.78,
+          maxLife: 0.78,
           color: [1.0, 0.34, 0.44]
         });
         shockwaves.push({
           x: player.x,
           y: player.y,
           radius: 4,
-          maxRadius: 240,
-          speed: 440,
-          life: 0.5,
-          maxLife: 0.5,
+          maxRadius: 270,
+          speed: 460,
+          life: 0.54,
+          maxLife: 0.54,
           color: [0.35, 0.94, 1.0]
         });
 
-        shakeMag = 26;
+        shakeMag = 28;
         arenaPulse = 1.0;
-        screenFlash = { r: 1.0, g: 0.3, b: 0.4, a: 0.32 };
+        screenFlash = { r: 1.0, g: 0.3, b: 0.42, a: 0.36 };
         sound.playDeath();
 
         let isNewBest = false;
@@ -1674,6 +1970,8 @@
         enemies = [];
         geoms = [];
         shockwaves = [];
+        flares = [];
+        subBursts = [];
         particles = [];
         popups = [];
 
@@ -2202,6 +2500,25 @@
         const top = arena.y + 2;
         const bottom = arena.y + arena.h - 2;
 
+        // Trigger delayed rolling firework sub-bursts
+        for (let i = subBursts.length - 1; i >= 0; i--) {
+          const sb = subBursts[i];
+          sb.delay -= dt;
+          if (sb.delay <= 0) {
+            subBursts.splice(i, 1);
+            addFlare(sb.x, sb.y, 68, sb.colorRGB, 0.22, 4);
+            grid.applyForce(sb.x, sb.y, 115, 11, sb.colorRGB, 0.45);
+            burstParticles(sb.x, sb.y, sb.count, sb.colorRGB, 80, sb.speedHi, 1.4, 3.2, 0.28, 0.78, "streak", [1.0, 0.24, 0.36]);
+            burstParticles(sb.x, sb.y, 8, [1.0, 0.96, 0.85], 40, 160, 1.2, 2.2, 0.35, 0.7, "ember", sb.colorRGB);
+          }
+        }
+
+        // Decay supernova flares
+        for (let i = flares.length - 1; i >= 0; i--) {
+          flares[i].life -= dt;
+          if (flares[i].life <= 0) flares.splice(i, 1);
+        }
+
         for (let i = particles.length - 1; i >= 0; i--) {
           const p = particles[i];
           p.life -= dt;
@@ -2209,6 +2526,18 @@
             particles.splice(i, 1);
             continue;
           }
+
+          // Spiral plasma wisp curl velocity rotation
+          if (p.kind === "wisp" && p.curl) {
+            const ang = p.curl * dt;
+            const c = Math.cos(ang);
+            const s = Math.sin(ang);
+            const nvx = p.vx * c - p.vy * s;
+            const nvy = p.vx * s + p.vy * c;
+            p.vx = nvx;
+            p.vy = nvy;
+          }
+
           const drag = Math.pow(p.drag, dt * 60);
           p.vx *= drag;
           p.vy *= drag;
@@ -2218,10 +2547,18 @@
             p.rot += p.rotSpd * dt;
           }
           if (p.bounce) {
-            if (p.x < left) { p.x = left; p.vx = Math.abs(p.vx) * 0.72; }
-            else if (p.x > right) { p.x = right; p.vx = -Math.abs(p.vx) * 0.72; }
-            if (p.y < top) { p.y = top; p.vy = Math.abs(p.vy) * 0.72; }
-            else if (p.y > bottom) { p.y = bottom; p.vy = -Math.abs(p.vy) * 0.72; }
+            let hit = false;
+            if (p.x < left) { p.x = left; p.vx = Math.abs(p.vx) * 0.72; hit = true; }
+            else if (p.x > right) { p.x = right; p.vx = -Math.abs(p.vx) * 0.72; hit = true; }
+            if (p.y < top) { p.y = top; p.vy = Math.abs(p.vy) * 0.72; hit = true; }
+            else if (p.y > bottom) { p.y = bottom; p.vy = -Math.abs(p.vy) * 0.72; hit = true; }
+
+            if (hit && !p.bouncedOnce && (p.kind === "streak" || p.kind === "wisp")) {
+              p.bouncedOnce = true;
+              if (Math.random() < 0.25 && particles.length < MAX_PARTICLES - 20) {
+                addFlare(p.x, p.y, 12, [p.r, p.g, p.b], 0.1, 4);
+              }
+            }
           }
         }
       }
@@ -2231,6 +2568,33 @@
           const sw = shockwaves[i];
           sw.life -= dt;
           sw.radius = Math.min(sw.maxRadius, sw.radius + sw.speed * dt);
+
+          // Shed incandescent tangent sparks from expanding shockwave perimeter!
+          const t = clamp(sw.life / sw.maxLife, 0, 1);
+          if (t > 0.2 && particles.length < MAX_PARTICLES - 120) {
+            const sparks = Math.random() < 0.6 ? 3 : 2;
+            for (let k = 0; k < sparks; k++) {
+              const ang = Math.random() * Math.PI * 2;
+              const px = sw.x + Math.cos(ang) * sw.radius;
+              const py = sw.y + Math.sin(ang) * sw.radius;
+              if (px < arena.x || px > arena.x + arena.w || py < arena.y || py > arena.y + arena.h) continue;
+              const tan = ang + (Math.random() < 0.5 ? Math.PI * 0.42 : -Math.PI * 0.42);
+              const spd = rand(55, 165);
+              pushParticle({
+                kind: "streak",
+                x: px, y: py,
+                vx: Math.cos(tan) * spd,
+                vy: Math.sin(tan) * spd,
+                r: sw.color[0], g: sw.color[1], b: sw.color[2],
+                cr: 1.0, cg: 0.4, cb: 0.2,
+                size: rand(1.1, 2.1),
+                life: rand(0.16, 0.34), maxLife: 0.34,
+                drag: 0.92, rot: 0, rotSpd: 0, curl: 0,
+                stretch: 0.045, bounce: false, bouncedOnce: false
+              });
+            }
+          }
+
           if (sw.life <= 0) shockwaves.splice(i, 1);
         }
       }
@@ -2470,24 +2834,30 @@
           ctx.restore();
         }
 
-        // Tumbling vector shards & Canvas 2D fallback sparks/embers
+        // Tumbling vector shards, supernova flares & Canvas 2D fallback sparks/wisps/embers
         ctx.save();
         ctx.globalCompositeOperation = "lighter";
         const drawAllParticles2D = !useWebGPU || !webgpu.ready;
+
         for (let i = 0; i < particles.length; i++) {
           const p = particles[i];
           const a = clamp(p.life / p.maxLife, 0, 1);
-          const cr = Math.round(p.r * 255);
-          const cg = Math.round(p.g * 255);
-          const cb = Math.round(p.b * 255);
+          // Heat-cooling color blend (hot start color -> cool tail color)
+          const mix = 1 - a;
+          const pr = p.r + ((p.cr ?? p.r) - p.r) * mix;
+          const pg = p.g + ((p.cg ?? p.g) - p.g) * mix;
+          const pb = p.b + ((p.cb ?? p.b) - p.b) * mix;
+          const cr = Math.round(clamp(pr, 0, 1) * 255);
+          const cg = Math.round(clamp(pg, 0, 1) * 255);
+          const cb = Math.round(clamp(pb, 0, 1) * 255);
 
           if (p.kind === "shard") {
             ctx.save();
             ctx.translate(p.x, p.y);
             ctx.rotate(p.rot);
-            ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, ${(a * 0.95).toFixed(3)})`;
-            ctx.lineWidth = 1.6;
-            const sz = p.size * (0.65 + a * 0.35);
+            ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, ${(a * 0.96).toFixed(3)})`;
+            ctx.lineWidth = 1.7;
+            const sz = p.size * (0.6 + a * 0.4);
             ctx.beginPath();
             ctx.moveTo(0, -sz);
             ctx.lineTo(sz * 0.72, sz * 0.55);
@@ -2497,25 +2867,91 @@
             ctx.restore();
           } else if (drawAllParticles2D) {
             if (p.kind === "ember") {
-              ctx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${(a * 0.9).toFixed(3)})`;
-              ctx.fillRect(p.x - p.size * 0.5, p.y - p.size * 0.5, p.size, p.size);
-            } else {
-              // Iconic Geometry Wars velocity-stretched spark streak
-              const tx = p.x - p.vx * (p.stretch || 0.04);
-              const ty = p.y - p.vy * (p.stretch || 0.04);
-              ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, ${(a * 0.92).toFixed(3)})`;
-              ctx.lineWidth = Math.max(1.1, p.size * 0.75);
+              const tw = 0.55 + 0.45 * Math.sin(time * 22 + i * 1.7);
+              const r = p.size * (0.7 + a * 0.5);
+              ctx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${(a * tw * 0.85).toFixed(3)})`;
+              ctx.fillRect(p.x - r * 0.5, p.y - r * 0.5, r, r);
+              ctx.fillStyle = `rgba(255, 255, 255, ${(a * tw * 0.55).toFixed(3)})`;
+              ctx.fillRect(p.x - 0.8, p.y - 0.8, 1.6, 1.6);
+            } else if (p.kind === "wisp") {
+              // Silky curved plasma comet tail
+              const tx = p.x - p.vx * 0.068;
+              const ty = p.y - p.vy * 0.068;
+              ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, ${(a * 0.55).toFixed(3)})`;
+              ctx.lineWidth = Math.max(2.2, p.size * 1.3);
               ctx.lineCap = "round";
               ctx.beginPath();
               ctx.moveTo(tx, ty);
               ctx.lineTo(p.x, p.y);
               ctx.stroke();
 
-              // White-hot leading spark core
-              ctx.fillStyle = `rgba(255, 255, 255, ${(a * 0.7).toFixed(3)})`;
-              ctx.fillRect(p.x - 0.9, p.y - 0.9, 1.8, 1.8);
+              ctx.strokeStyle = `rgba(255, 255, 255, ${(a * 0.85).toFixed(3)})`;
+              ctx.lineWidth = 1.2;
+              ctx.beginPath();
+              ctx.moveTo((tx + p.x) * 0.5, (ty + p.y) * 0.5);
+              ctx.lineTo(p.x, p.y);
+              ctx.stroke();
+            } else {
+              // Iconic Geometry Wars high-velocity needle spark (outer neon + inner white-hot core)
+              const stretch = p.stretch || 0.052;
+              const tx = p.x - p.vx * stretch;
+              const ty = p.y - p.vy * stretch;
+              ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, ${(a * 0.92).toFixed(3)})`;
+              ctx.lineWidth = Math.max(1.2, p.size * 0.82);
+              ctx.lineCap = "round";
+              ctx.beginPath();
+              ctx.moveTo(tx, ty);
+              ctx.lineTo(p.x, p.y);
+              ctx.stroke();
+
+              if (a > 0.3) {
+                ctx.strokeStyle = `rgba(255, 255, 255, ${((a - 0.3) * 1.15).toFixed(3)})`;
+                ctx.lineWidth = 1.0;
+                ctx.beginPath();
+                ctx.moveTo((tx + p.x) * 0.55, (ty + p.y) * 0.55);
+                ctx.lineTo(p.x, p.y);
+                ctx.stroke();
+              }
             }
           }
+        }
+
+        // Anamorphic supernova star-flares (4/6/8 crisp additive rays!)
+        for (let i = 0; i < flares.length; i++) {
+          const f = flares[i];
+          const t = clamp(f.life / f.maxLife, 0, 1);
+          const ease = t * t;
+          const r = f.radius * (1.28 - t * 0.55);
+          const cr = Math.round(f.r * 255);
+          const cg = Math.round(f.g * 255);
+          const cb = Math.round(f.b * 255);
+
+          ctx.save();
+          ctx.translate(f.x, f.y);
+          ctx.rotate(f.rot + (1 - t) * 0.35);
+
+          // Colored ray cross
+          for (let s = 0; s < f.spikes; s++) {
+            const ang = (s / f.spikes) * Math.PI;
+            const len = s % 2 === 0 ? r : r * 0.62;
+            const dx = Math.cos(ang) * len;
+            const dy = Math.sin(ang) * len;
+            ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, ${(ease * 0.72).toFixed(3)})`;
+            ctx.lineWidth = 2.6 + ease * 4.5;
+            ctx.lineCap = "round";
+            ctx.beginPath();
+            ctx.moveTo(-dx, -dy);
+            ctx.lineTo(dx, dy);
+            ctx.stroke();
+
+            ctx.strokeStyle = `rgba(255, 255, 255, ${(ease * 0.92).toFixed(3)})`;
+            ctx.lineWidth = 1.2 + ease * 1.4;
+            ctx.beginPath();
+            ctx.moveTo(-dx * 0.78, -dy * 0.78);
+            ctx.lineTo(dx * 0.78, dy * 0.78);
+            ctx.stroke();
+          }
+          ctx.restore();
         }
         ctx.restore();
 
@@ -2694,17 +3130,36 @@
           webgpu.pushGlow(sw.x + sx, sw.y + sy, sw.radius * 0.95, sw.color[0], sw.color[1], sw.color[2], t * 0.34);
         }
 
-        // Particles: velocity-stretched GPU line streaks + soft additive glow sprites
+        // Supernova flare center halos
+        for (const f of flares) {
+          const t = clamp(f.life / f.maxLife, 0, 1);
+          webgpu.pushGlow(f.x + sx, f.y + sy, f.radius * 0.9, f.r, f.g, f.b, t * t * 0.52);
+        }
+
+        // Particles: heat-cooling velocity-stretched GPU line needles + wisps + twinkling embers
         for (const p of particles) {
           const t = clamp(p.life / p.maxLife, 0, 1);
           if (p.kind === "shard") continue;
+          const mix = 1 - t;
+          const pr = p.r + ((p.cr ?? p.r) - p.r) * mix;
+          const pg = p.g + ((p.cg ?? p.g) - p.g) * mix;
+          const pb = p.b + ((p.cb ?? p.b) - p.b) * mix;
           if (p.kind === "streak") {
-            const tx = p.x - p.vx * (p.stretch || 0.042);
-            const ty = p.y - p.vy * (p.stretch || 0.042);
-            webgpu.pushLine(tx + sx, ty + sy, p.x + sx, p.y + sy, p.r, p.g, p.b, t * 0.95);
-            webgpu.pushGlow(p.x + sx, p.y + sy, p.size * 3.4, p.r, p.g, p.b, t * 0.65);
+            const stretch = p.stretch || 0.052;
+            const tx = p.x - p.vx * stretch;
+            const ty = p.y - p.vy * stretch;
+            webgpu.pushLine(tx + sx, ty + sy, p.x + sx, p.y + sy, pr, pg, pb, t * 0.98);
+            if (t > 0.35) {
+              webgpu.pushLine((tx + p.x) * 0.55 + sx, (ty + p.y) * 0.55 + sy, p.x + sx, p.y + sy, 1, 1, 1, (t - 0.35) * 0.9);
+            }
+            webgpu.pushGlow(p.x + sx, p.y + sy, p.size * 3.6, pr, pg, pb, t * 0.65);
+          } else if (p.kind === "wisp") {
+            const tx = p.x - p.vx * 0.068;
+            const ty = p.y - p.vy * 0.068;
+            webgpu.pushLine(tx + sx, ty + sy, p.x + sx, p.y + sy, pr, pg, pb, t * 0.92);
+            webgpu.pushGlow(p.x + sx, p.y + sy, p.size * 4.8, pr, pg, pb, t * 0.85);
           } else {
-            webgpu.pushGlow(p.x + sx, p.y + sy, p.size * 4.4, p.r, p.g, p.b, t * 0.85);
+            webgpu.pushGlow(p.x + sx, p.y + sy, p.size * 4.6, pr, pg, pb, t * 0.85);
           }
         }
       }
@@ -2778,6 +3233,7 @@
       function frame(ts) {
         const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
         lastTs = ts;
+        sound.tickMusic(mode, wave, mult);
         update(dt);
         render();
         requestAnimationFrame(frame);
