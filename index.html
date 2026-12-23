@@ -501,6 +501,10 @@
           <span>Touch &amp; Drag</span>
           <span>· <span class="kbd">P</span> Pause</span>
         </div>
+        <div style="margin-top: 14px; display: flex; align-items: center; justify-content: center; gap: 10px;">
+          <button id="title-update-btn" class="chip-btn" style="padding: 6px 13px; font-size: 11px;" title="Clear cache and reload latest version">Update / Reload</button>
+          <span style="font-size: 11px; letter-spacing: 0.14em; color: rgba(126, 163, 189, 0.72); text-transform: uppercase;">v1.5</span>
+        </div>
       </div>
     </div>
 
@@ -515,7 +519,7 @@
           <button id="restart-pause-btn" class="chip-btn" style="padding: 9px 18px;">Restart Run</button>
           <button id="update-btn" class="chip-btn" style="padding: 9px 16px;" title="Clear cache and reload latest version">Update / Reload</button>
         </div>
-        <div id="version-tag" style="margin-top: 14px; font-size: 11px; letter-spacing: 0.14em; color: rgba(126, 163, 189, 0.72); text-transform: uppercase;">v1.4</div>
+        <div id="version-tag" style="margin-top: 14px; font-size: 11px; letter-spacing: 0.14em; color: rgba(126, 163, 189, 0.72); text-transform: uppercase;">v1.5</div>
       </div>
     </div>
 
@@ -932,7 +936,7 @@
 
         resize(arena) {
           this.arena = arena;
-          const targetSpacing = clamp(Math.round(Math.min(arena.w, arena.h) / 24), 40, 48);
+          const targetSpacing = Math.max(40, Math.min(48, Math.round(Math.min(arena.w, arena.h) / 24)));
           this.spacing = targetSpacing;
           this.cols = Math.max(8, Math.floor(arena.w / this.spacing) + 1);
           this.rows = Math.max(8, Math.floor(arena.h / this.spacing) + 1);
@@ -1376,6 +1380,7 @@
       const resumeBtn = document.getElementById("resume-btn");
       const restartPauseBtn = document.getElementById("restart-pause-btn");
       const updateBtn = document.getElementById("update-btn");
+      const titleUpdateBtn = document.getElementById("title-update-btn");
       const retryBtn = document.getElementById("retry-btn");
       const newBestBadge = document.getElementById("new-best-badge");
 
@@ -2130,9 +2135,9 @@
       retryBtn.addEventListener("click", startGame);
       resumeBtn.addEventListener("click", togglePause);
       restartPauseBtn.addEventListener("click", startGame);
-      updateBtn.addEventListener("click", async () => {
-        updateBtn.disabled = true;
-        updateBtn.textContent = "Updating…";
+      const forceUpdatePWA = async (btn) => {
+        btn.disabled = true;
+        btn.textContent = "Updating…";
         try {
           if ("serviceWorker" in navigator) {
             const regs = await navigator.serviceWorker.getRegistrations();
@@ -2148,7 +2153,9 @@
         const url = new URL(window.location.href);
         url.searchParams.set("v", String(Date.now()));
         window.location.replace(url.toString());
-      });
+      };
+      updateBtn.addEventListener("click", () => forceUpdatePWA(updateBtn));
+      titleUpdateBtn.addEventListener("click", () => forceUpdatePWA(titleUpdateBtn));
       pauseBtn.addEventListener("click", () => {
         sound.unlock();
         if (mode === "playing" || mode === "paused") togglePause();
