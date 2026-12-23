@@ -503,7 +503,7 @@
         </div>
         <div style="margin-top: 14px; display: flex; align-items: center; justify-content: center; gap: 10px;">
           <button id="title-update-btn" class="chip-btn" style="padding: 6px 13px; font-size: 11px;" title="Clear cache and reload latest version">Update / Reload</button>
-          <span style="font-size: 11px; letter-spacing: 0.14em; color: rgba(126, 163, 189, 0.72); text-transform: uppercase;">v1.7</span>
+          <span style="font-size: 11px; letter-spacing: 0.14em; color: rgba(126, 163, 189, 0.72); text-transform: uppercase;">v1.8</span>
         </div>
       </div>
     </div>
@@ -519,7 +519,7 @@
           <button id="restart-pause-btn" class="chip-btn" style="padding: 9px 18px;">Restart Run</button>
           <button id="update-btn" class="chip-btn" style="padding: 9px 16px;" title="Clear cache and reload latest version">Update / Reload</button>
         </div>
-        <div id="version-tag" style="margin-top: 14px; font-size: 11px; letter-spacing: 0.14em; color: rgba(126, 163, 189, 0.72); text-transform: uppercase;">v1.7</div>
+        <div id="version-tag" style="margin-top: 14px; font-size: 11px; letter-spacing: 0.14em; color: rgba(126, 163, 189, 0.72); text-transform: uppercase;">v1.8</div>
       </div>
     </div>
 
@@ -1887,9 +1887,10 @@
             y: e.y,
             vx: Math.cos(ang) * spd,
             vy: Math.sin(ang) * spd,
-            life: 7.5,
-            maxLife: 7.5,
-            angle: Math.random() * Math.PI
+            life: 10.0,
+            maxLife: 10.0,
+            angle: Math.random() * Math.PI,
+            latched: false
           });
         }
 
@@ -2502,12 +2503,15 @@
           }
         }
 
-        // ---- Geoms ----
+        // ---- Geoms (snappy magnetic latch & zip like GW2) ----
         let gotGeom = false;
+        const magnetRange = 225;
+        const latchRange = 160;
+        const pickupDist = player.radius + 17;
         for (let i = geoms.length - 1; i >= 0; i--) {
           const gm = geoms[i];
-          gm.life -= dt;
-          gm.angle += dt * 4.5;
+          if (!gm.latched) gm.life -= dt;
+          gm.angle += dt * (gm.latched ? 12 : 5);
           if (gm.life <= 0) {
             geoms.splice(i, 1);
             continue;
@@ -2516,23 +2520,45 @@
           const dx = player.x - gm.x;
           const dy = player.y - gm.y;
           const d = Math.hypot(dx, dy);
-          if (d < 135 && d > 0.1) {
-            const pull = (1 - d / 135) * 580;
+
+          if (d < latchRange) {
+            gm.latched = true;
+          }
+
+          if (gm.latched && d > 0.1) {
+            // Lock on and zip straight to the ship even if the player dodges away
+            const zipSpeed = 520 + (1 - Math.min(1, d / magnetRange)) * 420;
+            const targetVx = (dx / d) * zipSpeed;
+            const targetVy = (dy / d) * zipSpeed;
+            const snap = 1 - Math.exp(-16 * dt);
+            gm.vx += (targetVx - gm.vx) * snap;
+            gm.vy += (targetVy - gm.vy) * snap;
+          } else if (d < magnetRange && d > 0.1) {
+            const norm = 1 - d / magnetRange;
+            const pull = (0.35 + norm * norm * 1.65) * 1250;
             gm.vx += (dx / d) * pull * dt;
             gm.vy += (dy / d) * pull * dt;
+            const drag = Math.pow(0.22, dt);
+            gm.vx *= drag;
+            gm.vy *= drag;
+          } else {
+            const drag = Math.pow(0.14, dt);
+            gm.vx *= drag;
+            gm.vy *= drag;
           }
-          gm.vx *= Math.pow(0.12, dt);
-          gm.vy *= Math.pow(0.12, dt);
+
           gm.x = clamp(gm.x + gm.vx * dt, arena.x + 8, arena.x + arena.w - 8);
           gm.y = clamp(gm.y + gm.vy * dt, arena.y + 8, arena.y + arena.h - 8);
 
-          if (d < player.radius + 13) {
+          const postD = Math.hypot(player.x - gm.x, player.y - gm.y);
+          if (d < pickupDist || postD < pickupDist) {
             geoms.splice(i, 1);
             mult = Math.min(99, mult + 1);
             if (mult > peakMult) peakMult = mult;
             score += 25 * mult;
             gotGeom = true;
-            burstParticles(gm.x, gm.y, 4, [0.22, 1.0, 0.62], 35, 110, 1.0, 2.2, 0.14, 0.3);
+            grid.applyForce(gm.x, gm.y, 44, 2.2, [0.22, 1.0, 0.62], 0.18);
+            burstParticles(gm.x, gm.y, 6, [0.22, 1.0, 0.62], 65, 190, 1.0, 2.0, 0.14, 0.28, "streak", [0.85, 1.0, 0.92]);
           }
         }
         if (gotGeom) {
